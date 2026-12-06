@@ -971,7 +971,7 @@ fn HasRelevantEvent(Events: &[DebouncedEvent], SourceDirectory: &Path) -> bool {
 }
 
 fn RegisterWatchTargets(
-    FileWatcher: &mut impl Watcher,
+    FileWatcher: &mut dyn Watcher,
     Config: &ProjectConfig,
     Style: &TerminalStyle,
 ) {
