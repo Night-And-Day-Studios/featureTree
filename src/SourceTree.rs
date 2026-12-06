@@ -1,4 +1,5 @@
-use crate::Routing::{parseStem, ClientTarget, ScriptTarget};
+use crate::ConfigFile::{destinationSegments, Settings, DEFAULT_ROUTE_NAME};
+use crate::Routing::{parseStem, syncRuleUse};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -11,24 +12,19 @@ const INIT_FILE_STEM: &str = "init";
 const POSIX_SEPARATOR: &str = "/";
 const GLOB_METACHARACTERS: &str = "*?[]{}";
 const GITKEEP_FILE_NAME: &str = ".gitkeep";
+const NATIVE_SCRIPT_SUFFIXES: &[&str] = &[".server", ".client"];
 
 const SOURCE_DIRECTORY_NAME: &str = "src";
 const STARTUP_DIRECTORY_NAME: &str = "startup";
-const PACKAGES_DIRECTORY_NAME: &str = "Packages";
-const SERVER_PACKAGES_DIRECTORY_NAME: &str = "ServerPackages";
 
 const CLASS_NAME_KEY: &str = "$className";
 const PATH_KEY: &str = "$path";
 const FOLDER_CLASS_NAME: &str = "Folder";
 const DATA_MODEL_CLASS_NAME: &str = "DataModel";
 const STARTER_PLAYER_CLASS_NAME: &str = "StarterPlayer";
-const STARTER_PLAYER_SCRIPTS_CLASS_NAME: &str = "StarterPlayerScripts";
-const REPLICATED_STORAGE_NAME: &str = "ReplicatedStorage";
-const REPLICATED_FIRST_NAME: &str = "ReplicatedFirst";
-const SERVER_SCRIPT_SERVICE_NAME: &str = "ServerScriptService";
+const STARTER_PLAYER_CHILDREN: &[&str] = &["StarterPlayerScripts", "StarterCharacterScripts"];
 const SOURCE_FOLDER_NAME: &str = "Source";
 const STARTUP_FOLDER_NAME: &str = "Startup";
-const TOP_LEVEL_FOLDER_NAMES: &[&str] = &["Features", "Core", "Game"];
 const GENERIC_FILE_NAMES: &[&str] = &["server", "client", "utils", "types"];
 const UI_FOLDER_NAME: &str = "ui";
 const UI_INSTANCE_NAME: &str = "UI";
@@ -37,9 +33,7 @@ pub struct TreeOptions {
 	pub root: PathBuf,
 	pub sourceDirectory: PathBuf,
 	pub projectName: String,
-	pub clientTarget: ClientTarget,
-	pub sharedStartupScripts: Vec<(String, String)>,
-	pub serverStartupScripts: Vec<(String, String)>,
+	pub settings: Settings,
 }
 
 #[derive(Serialize)]
@@ -70,22 +64,24 @@ struct SourceFile {
 	folders: Vec<String>,
 	instanceName: String,
 	isInit: bool,
-	target: ScriptTarget,
+	route: String,
+	taggedRoute: Option<String>,
 }
 
 struct Trees {
-	shared: Value,
-	server: Value,
-	client: Value,
+	destinationByRoute: BTreeMap<String, String>,
+	byDestination: BTreeMap<String, Value>,
 }
 
 impl Trees {
-	fn treeFor(&mut self, target: ScriptTarget) -> &mut Value {
-		match target {
-			ScriptTarget::Shared => &mut self.shared,
-			ScriptTarget::Server => &mut self.server,
-			ScriptTarget::Client => &mut self.client,
-		}
+	fn treeFor(&mut self, route: &str) -> Result<&mut Value, String> {
+		let destination = self
+			.destinationByRoute
+			.get(route)
+			.ok_or_else(|| format!("no route named `{route}`"))?;
+		self.byDestination
+			.get_mut(destination)
+			.ok_or_else(|| format!("no destination for route `{route}`"))
 	}
 }
 
@@ -138,6 +134,17 @@ fn toPascalCase(text: &str) -> String {
 	}
 }
 
+fn stripNativeScriptSuffix(baseName: &str) -> String {
+	for suffix in NATIVE_SCRIPT_SUFFIXES {
+		if let Some(stripped) = baseName.strip_suffix(suffix) {
+			if !stripped.is_empty() {
+				return stripped.to_string();
+			}
+		}
+	}
+	baseName.to_string()
+}
+
 fn resolveInstanceName(baseName: &str, parentFolder: &str, isInit: bool) -> String {
 	if isInit {
 		return parentFolder.to_string();
@@ -151,7 +158,27 @@ fn resolveInstanceName(baseName: &str, parentFolder: &str, isInit: bool) -> Stri
 	}
 }
 
-fn parseSourceFile(relativePath: &Path, warnings: &mut Vec<String>) -> Option<SourceFile> {
+fn toProjectPath(relativePath: &Path) -> String {
+	let parts: Vec<String> = relativePath
+		.iter()
+		.map(|pathPart| pathPart.to_string_lossy().to_string())
+		.collect();
+	format!("{SOURCE_DIRECTORY_NAME}{POSIX_SEPARATOR}{}", parts.join(POSIX_SEPARATOR))
+}
+
+fn findFolderRoute(directories: &[String], settings: &Settings) -> Option<String> {
+	directories
+		.first()
+		.map(|directory| directory.to_lowercase())
+		.filter(|name| name != DEFAULT_ROUTE_NAME && settings.routes.contains_key(name.as_str()))
+}
+
+fn parseSourceFile(
+	relativePath: &Path,
+	settings: &Settings,
+	warnings: &mut Vec<String>,
+) -> Option<SourceFile> {
+	let projectPath = toProjectPath(relativePath);
 	let mut directories: Vec<String> = relativePath
 		.iter()
 		.map(|pathPart| pathPart.to_string_lossy().to_string())
@@ -160,15 +187,8 @@ fn parseSourceFile(relativePath: &Path, warnings: &mut Vec<String>) -> Option<So
 	let fileName = directories.pop()?;
 	let fileStem = fileName.strip_suffix(LUAU_EXTENSION)?;
 
-	let posixRelativePath = directories
-		.iter()
-		.map(String::as_str)
-		.chain(std::iter::once(fileName.as_str()))
-		.collect::<Vec<&str>>()
-		.join(POSIX_SEPARATOR);
-	let projectPath = format!("{SOURCE_DIRECTORY_NAME}{POSIX_SEPARATOR}{posixRelativePath}");
-
-	let parsedStem = parseStem(fileStem);
+	let isKnownRoute = |tag: &str| tag != DEFAULT_ROUTE_NAME && settings.routes.contains_key(tag);
+	let parsedStem = parseStem(fileStem, &isKnownRoute);
 	if let Some(warning) = &parsedStem.warning {
 		warnings.push(format!("{projectPath}: {warning}"));
 	}
@@ -176,14 +196,27 @@ fn parseSourceFile(relativePath: &Path, warnings: &mut Vec<String>) -> Option<So
 		return None;
 	}
 
-	let folders: Vec<String> = directories.iter().map(|directory| toPascalCase(directory)).collect();
-	let parentFolder = folders.last().cloned().unwrap_or_default();
-	let isInit = parsedStem.baseName == INIT_FILE_STEM;
+	let baseName = stripNativeScriptSuffix(&parsedStem.baseName);
+	let folderRoute = findFolderRoute(&directories, settings);
+	let routeFolderCount = usize::from(folderRoute.is_some());
+	let folders: Vec<String> = directories
+		.iter()
+		.skip(routeFolderCount)
+		.map(|directory| toPascalCase(directory))
+		.collect();
 
-	let instanceName = resolveInstanceName(&parsedStem.baseName, &parentFolder, isInit);
+	let parentFolder = folders.last().cloned().unwrap_or_default();
+	let isInit = baseName == INIT_FILE_STEM;
+	let instanceName = resolveInstanceName(&baseName, &parentFolder, isInit);
 	if instanceName.is_empty() {
 		return None;
 	}
+
+	let route = parsedStem
+		.route
+		.clone()
+		.or(folderRoute)
+		.unwrap_or_else(|| DEFAULT_ROUTE_NAME.to_string());
 
 	Some(SourceFile {
 		projectPath,
@@ -192,18 +225,23 @@ fn parseSourceFile(relativePath: &Path, warnings: &mut Vec<String>) -> Option<So
 		folders,
 		instanceName,
 		isInit,
-		target: parsedStem.target,
+		route,
+		taggedRoute: parsedStem.route,
 	})
 }
 
-fn isMappableSourcePath(relativePath: &Path) -> bool {
+fn isMappableSourcePath(relativePath: &Path, startupPaths: &HashSet<&str>) -> bool {
 	let topFolder = relativePath
 		.iter()
 		.next()
 		.and_then(|pathPart| pathPart.to_str())
 		.unwrap_or("");
 
-	topFolder != STARTUP_DIRECTORY_NAME && relativePath.to_string_lossy().ends_with(LUAU_EXTENSION)
+	let isLuauFile = relativePath.to_string_lossy().ends_with(LUAU_EXTENSION);
+	let isStartupFile = topFolder == STARTUP_DIRECTORY_NAME
+		|| startupPaths.contains(toProjectPath(relativePath).as_str());
+
+	isLuauFile && !isStartupFile
 }
 
 fn compareSourceFiles(left: &SourceFile, right: &SourceFile) -> std::cmp::Ordering {
@@ -214,22 +252,28 @@ fn compareSourceFiles(left: &SourceFile, right: &SourceFile) -> std::cmp::Orderi
 		.then_with(|| left.projectPath.cmp(&right.projectPath))
 }
 
-fn listSourceFiles(sourceDirectory: &Path, warnings: &mut Vec<String>) -> Vec<SourceFile> {
+fn listSourceFiles(
+	sourceDirectory: &Path,
+	settings: &Settings,
+	warnings: &mut Vec<String>,
+) -> Vec<SourceFile> {
 	if !sourceDirectory.exists() {
 		return Vec::new();
 	}
+
+	let startupPaths: HashSet<&str> = settings.startup.iter().map(|script| script.path.as_str()).collect();
 
 	let relativePaths: Vec<PathBuf> = WalkDir::new(sourceDirectory)
 		.into_iter()
 		.flatten()
 		.filter(|entry| entry.file_type().is_file())
 		.filter_map(|entry| entry.path().strip_prefix(sourceDirectory).ok().map(Path::to_path_buf))
-		.filter(|relativePath| isMappableSourcePath(relativePath))
+		.filter(|relativePath| isMappableSourcePath(relativePath, &startupPaths))
 		.collect();
 
 	let mut files: Vec<SourceFile> = relativePaths
 		.iter()
-		.filter_map(|relativePath| parseSourceFile(relativePath, warnings))
+		.filter_map(|relativePath| parseSourceFile(relativePath, settings, warnings))
 		.collect();
 
 	files.sort_by(compareSourceFiles);
@@ -253,7 +297,8 @@ fn escapeGlob(fileName: &str) -> String {
 fn collectSyncRules(files: &[SourceFile]) -> Vec<SyncRule> {
 	let mut ruleByFileName: BTreeMap<&str, &'static str> = BTreeMap::new();
 	for file in files {
-		if let Some(useType) = file.target.syncRuleUse() {
+		let useType = file.taggedRoute.as_deref().and_then(syncRuleUse);
+		if let Some(useType) = useType {
 			ruleByFileName.insert(file.fileName.as_str(), useType);
 		}
 	}
@@ -331,7 +376,7 @@ fn mapSourceFiles(
 
 	for file in files {
 		if isInsideClaimedDirectory(&file.directories, &claimedDirectories) {
-			if file.target != ScriptTarget::Shared {
+			if file.taggedRoute.is_some() {
 				warnings.push(format!(
 					"{}: tag is not routed because an init file claims this directory",
 					file.projectPath
@@ -340,11 +385,10 @@ fn mapSourceFiles(
 			continue;
 		}
 
-		let targetTree = trees.treeFor(file.target);
-		let outcome = if file.isInit {
-			insertInitFile(file, targetTree, &mut claimedDirectories)
-		} else {
-			insertPlainFile(file, targetTree)
+		let outcome = match trees.treeFor(&file.route) {
+			Ok(targetTree) if file.isInit => insertInitFile(file, targetTree, &mut claimedDirectories),
+			Ok(targetTree) => insertPlainFile(file, targetTree),
+			Err(message) => Err(message),
 		};
 
 		if let Err(message) = outcome {
@@ -353,16 +397,16 @@ fn mapSourceFiles(
 	}
 }
 
-fn buildSourceTree(startupScripts: &[(String, String)]) -> Value {
+fn buildSourceTree(folders: &[String], startupScripts: &[(&str, &str)]) -> Value {
 	let mut treeEntries = vec![(CLASS_NAME_KEY, Value::String(FOLDER_CLASS_NAME.to_string()))];
-	for folderName in TOP_LEVEL_FOLDER_NAMES {
-		treeEntries.push((*folderName, folderNode()));
+	for folderName in folders {
+		treeEntries.push((folderName.as_str(), folderNode()));
 	}
 
 	if !startupScripts.is_empty() {
 		let mut startupEntries = vec![(CLASS_NAME_KEY, Value::String(FOLDER_CLASS_NAME.to_string()))];
 		for (instanceName, scriptPath) in startupScripts {
-			startupEntries.push((instanceName.as_str(), pathNode(scriptPath)));
+			startupEntries.push((*instanceName, pathNode(scriptPath)));
 		}
 		treeEntries.push((STARTUP_FOLDER_NAME, objectNode(startupEntries)));
 	}
@@ -370,66 +414,101 @@ fn buildSourceTree(startupScripts: &[(String, String)]) -> Value {
 	objectNode(treeEntries)
 }
 
-fn buildClientContainer(clientTarget: ClientTarget, clientTree: Value) -> (&'static str, Value) {
-	match clientTarget {
-		ClientTarget::ReplicatedFirst => (
-			REPLICATED_FIRST_NAME,
-			objectNode(vec![(SOURCE_FOLDER_NAME, clientTree)]),
-		),
-		ClientTarget::StarterPlayerScripts => (
-			STARTER_PLAYER_CLASS_NAME,
-			objectNode(vec![
-				(CLASS_NAME_KEY, Value::String(STARTER_PLAYER_CLASS_NAME.to_string())),
-				(
-					STARTER_PLAYER_SCRIPTS_CLASS_NAME,
-					objectNode(vec![
-						(CLASS_NAME_KEY, Value::String(STARTER_PLAYER_SCRIPTS_CLASS_NAME.to_string())),
-						(SOURCE_FOLDER_NAME, clientTree),
-					]),
-				),
-			]),
-		),
+fn buildTrees(settings: &Settings) -> Trees {
+	let destinationByRoute: BTreeMap<String, String> = settings
+		.routes
+		.iter()
+		.map(|(route, destination)| {
+			(route.clone(), destinationSegments(destination).join(POSIX_SEPARATOR))
+		})
+		.collect();
+
+	let mut byDestination: BTreeMap<String, Value> = BTreeMap::new();
+	for destination in destinationByRoute.values() {
+		if byDestination.contains_key(destination) {
+			continue;
+		}
+
+		let startupScripts: Vec<(&str, &str)> = settings
+			.startup
+			.iter()
+			.filter(|script| {
+				destinationByRoute.get(&script.route).map(String::as_str) == Some(destination.as_str())
+			})
+			.map(|script| (script.name.as_str(), script.path.as_str()))
+			.collect();
+
+		byDestination.insert(destination.clone(), buildSourceTree(&settings.folders, &startupScripts));
+	}
+
+	Trees {
+		destinationByRoute,
+		byDestination,
 	}
 }
 
-fn buildDataModelTree(options: &TreeOptions, trees: Trees) -> Value {
-	let (clientContainerName, clientContainer) = buildClientContainer(options.clientTarget, trees.client);
+fn containerNode(index: usize, parentSegment: Option<&str>, segment: &str) -> Value {
+	let isStarterPlayer = index == 0 && segment == STARTER_PLAYER_CLASS_NAME;
+	let isStarterPlayerChild =
+		parentSegment == Some(STARTER_PLAYER_CLASS_NAME) && STARTER_PLAYER_CHILDREN.contains(&segment);
 
-	objectNode(vec![
-		(CLASS_NAME_KEY, Value::String(DATA_MODEL_CLASS_NAME.to_string())),
-		(
-			REPLICATED_STORAGE_NAME,
-			objectNode(vec![
-				(SOURCE_FOLDER_NAME, trees.shared),
-				(PACKAGES_DIRECTORY_NAME, packagesNode(&options.root, PACKAGES_DIRECTORY_NAME)),
-			]),
-		),
-		(
-			SERVER_SCRIPT_SERVICE_NAME,
-			objectNode(vec![
-				(SOURCE_FOLDER_NAME, trees.server),
-				(
-					SERVER_PACKAGES_DIRECTORY_NAME,
-					packagesNode(&options.root, SERVER_PACKAGES_DIRECTORY_NAME),
-				),
-			]),
-		),
-		(clientContainerName, clientContainer),
-	])
+	if isStarterPlayer || isStarterPlayerChild {
+		classNode(segment)
+	} else if index == 0 {
+		objectNode(Vec::new())
+	} else {
+		folderNode()
+	}
+}
+
+fn ensureContainer<'a>(root: &'a mut Value, segments: &[&str]) -> &'a mut Map<String, Value> {
+	let mut current = root;
+	let mut parentSegment: Option<&str> = None;
+	for (index, segment) in segments.iter().enumerate() {
+		let children = current.as_object_mut().expect("Rojo node must be an object");
+		let child = children
+			.entry(segment.to_string())
+			.or_insert_with(|| containerNode(index, parentSegment, segment));
+		current = child;
+		parentSegment = Some(*segment);
+	}
+	current.as_object_mut().expect("Rojo node must be an object")
+}
+
+fn buildDataModelTree(options: &TreeOptions, trees: Trees) -> Value {
+	let mut dataModel = classNode(DATA_MODEL_CLASS_NAME);
+	let Trees {
+		destinationByRoute,
+		byDestination,
+	} = trees;
+
+	for (packageDirectory, route) in &options.settings.packages {
+		let Some(destination) = destinationByRoute.get(route) else {
+			continue;
+		};
+		let segments: Vec<&str> = destination.split(POSIX_SEPARATOR).collect();
+		ensureContainer(&mut dataModel, &segments).insert(
+			packageDirectory.clone(),
+			packagesNode(&options.root, packageDirectory),
+		);
+	}
+
+	for (destination, sourceTree) in byDestination {
+		let segments: Vec<&str> = destination.split(POSIX_SEPARATOR).collect();
+		ensureContainer(&mut dataModel, &segments).insert(SOURCE_FOLDER_NAME.to_string(), sourceTree);
+	}
+
+	dataModel
 }
 
 pub fn buildProject(options: &TreeOptions) -> Result<BuildOutput, Vec<String>> {
 	let mut warnings: Vec<String> = Vec::new();
 	let mut errors: Vec<String> = Vec::new();
 
-	let files = listSourceFiles(&options.sourceDirectory, &mut warnings);
+	let files = listSourceFiles(&options.sourceDirectory, &options.settings, &mut warnings);
 	let syncRules = collectSyncRules(&files);
 
-	let mut trees = Trees {
-		shared: buildSourceTree(&options.sharedStartupScripts),
-		server: buildSourceTree(&options.serverStartupScripts),
-		client: buildSourceTree(&[]),
-	};
+	let mut trees = buildTrees(&options.settings);
 	mapSourceFiles(&files, &mut trees, &mut warnings, &mut errors);
 
 	if !errors.is_empty() {
@@ -454,19 +533,28 @@ pub fn buildProject(options: &TreeOptions) -> Result<BuildOutput, Vec<String>> {
 mod tests {
 	use super::*;
 
-	fn sourceFile(directories: &[&str], fileName: &str, target: ScriptTarget, isInit: bool) -> SourceFile {
+	fn sourceFile(directories: &[&str], fileName: &str, route: &str, tagged: bool) -> SourceFile {
 		let directoryNames: Vec<String> = directories.iter().map(|name| name.to_string()).collect();
 		let folders = directoryNames.iter().map(|name| toPascalCase(name)).collect::<Vec<String>>();
-		let instanceName = fileName.split('@').next().unwrap_or(fileName).trim().to_string();
+		let instanceName = fileName.trim_end_matches(".luau").split('@').next().unwrap_or(fileName).trim().to_string();
 		SourceFile {
 			projectPath: format!("src/{}/{fileName}", directoryNames.join("/")),
 			fileName: fileName.to_string(),
 			directories: directoryNames,
 			folders,
 			instanceName,
-			isInit,
-			target,
+			isInit: false,
+			route: route.to_string(),
+			taggedRoute: tagged.then(|| route.to_string()),
 		}
+	}
+
+	fn mapFiles(files: &[SourceFile]) -> (Vec<String>, Vec<String>) {
+		let mut trees = buildTrees(&Settings::default());
+		let mut warnings = Vec::new();
+		let mut errors = Vec::new();
+		mapSourceFiles(files, &mut trees, &mut warnings, &mut errors);
+		(warnings, errors)
 	}
 
 	#[test]
@@ -478,14 +566,31 @@ mod tests {
 	#[test]
 	fn sameNameInSameTreeIsACollision() {
 		let files = vec![
-			sourceFile(&["features"], "a@server.luau", ScriptTarget::Server, false),
-			sourceFile(&["features"], "a @server.luau", ScriptTarget::Server, false),
+			sourceFile(&["features"], "a@server.luau", "server", true),
+			sourceFile(&["features"], "a @server.luau", "server", true),
 		];
-		let mut trees = Trees {
-			shared: buildSourceTree(&[]),
-			server: buildSourceTree(&[]),
-			client: buildSourceTree(&[]),
-		};
+		assert_eq!(mapFiles(&files).1.len(), 1);
+	}
+
+	#[test]
+	fn sameNameInDifferentTreesIsFine() {
+		let files = vec![
+			sourceFile(&["features"], "a@server.luau", "server", true),
+			sourceFile(&["features"], "a@client.luau", "client", true),
+			sourceFile(&["features"], "a.luau", "*", false),
+		];
+		assert!(mapFiles(&files).1.is_empty());
+	}
+
+	#[test]
+	fn routesSharingADestinationShareATree() {
+		let mut settings = Settings::default();
+		settings.routes.insert("gui".to_string(), "ReplicatedStorage".to_string());
+		let mut trees = buildTrees(&settings);
+		let files = vec![
+			sourceFile(&["features"], "a@gui.luau", "gui", true),
+			sourceFile(&["features"], "a.luau", "*", false),
+		];
 		let mut warnings = Vec::new();
 		let mut errors = Vec::new();
 		mapSourceFiles(&files, &mut trees, &mut warnings, &mut errors);
@@ -493,30 +598,19 @@ mod tests {
 	}
 
 	#[test]
-	fn sameNameInDifferentTreesIsFine() {
+	fn syncRulesAreDeduplicatedByFileName() {
 		let files = vec![
-			sourceFile(&["features"], "a@server.luau", ScriptTarget::Server, false),
-			sourceFile(&["features"], "a@client.luau", ScriptTarget::Client, false),
-			sourceFile(&["features"], "a.luau", ScriptTarget::Shared, false),
+			sourceFile(&["a"], "x@server.luau", "server", true),
+			sourceFile(&["b"], "x@server.luau", "server", true),
+			sourceFile(&["b"], "y.luau", "*", false),
+			sourceFile(&["b"], "z@gui.luau", "gui", true),
 		];
-		let mut trees = Trees {
-			shared: buildSourceTree(&[]),
-			server: buildSourceTree(&[]),
-			client: buildSourceTree(&[]),
-		};
-		let mut warnings = Vec::new();
-		let mut errors = Vec::new();
-		mapSourceFiles(&files, &mut trees, &mut warnings, &mut errors);
-		assert!(errors.is_empty());
+		assert_eq!(collectSyncRules(&files).len(), 1);
 	}
 
 	#[test]
-	fn syncRulesAreDeduplicatedByFileName() {
-		let files = vec![
-			sourceFile(&["a"], "x@server.luau", ScriptTarget::Server, false),
-			sourceFile(&["b"], "x@server.luau", ScriptTarget::Server, false),
-			sourceFile(&["b"], "y.luau", ScriptTarget::Shared, false),
-		];
-		assert_eq!(collectSyncRules(&files).len(), 1);
+	fn nativeScriptSuffixIsStripped() {
+		assert_eq!(stripNativeScriptSuffix("combat.server"), "combat");
+		assert_eq!(stripNativeScriptSuffix("combat"), "combat");
 	}
 }

@@ -1,47 +1,29 @@
-use clap::ValueEnum;
-
 const TAG_DELIMITER: char = '@';
-const SERVER_TAG: &str = "server";
-const CLIENT_TAG: &str = "client";
 const SERVER_RULE_USE: &str = "serverScript";
 const CLIENT_RULE_USE: &str = "clientScript";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ClientTarget {
-	#[value(name = "starter-player-scripts")]
-	StarterPlayerScripts,
-	#[value(name = "replicated-first")]
-	ReplicatedFirst,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScriptTarget {
-	Shared,
-	Server,
-	Client,
-}
-
-impl ScriptTarget {
-	pub fn syncRuleUse(self) -> Option<&'static str> {
-		match self {
-			ScriptTarget::Shared => None,
-			ScriptTarget::Server => Some(SERVER_RULE_USE),
-			ScriptTarget::Client => Some(CLIENT_RULE_USE),
-		}
-	}
-}
+pub const SERVER_ROUTE_NAME: &str = "server";
+pub const CLIENT_ROUTE_NAME: &str = "client";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedStem {
 	pub baseName: String,
-	pub target: ScriptTarget,
+	pub route: Option<String>,
 	pub warning: Option<String>,
 }
 
-pub fn parseStem(fileStem: &str) -> ParsedStem {
+pub fn syncRuleUse(routeName: &str) -> Option<&'static str> {
+	match routeName {
+		SERVER_ROUTE_NAME => Some(SERVER_RULE_USE),
+		CLIENT_ROUTE_NAME => Some(CLIENT_RULE_USE),
+		_ => None,
+	}
+}
+
+pub fn parseStem(fileStem: &str, isKnownRoute: &dyn Fn(&str) -> bool) -> ParsedStem {
 	let untagged = |warning: Option<String>| ParsedStem {
 		baseName: fileStem.trim().to_string(),
-		target: ScriptTarget::Shared,
+		route: None,
 		warning,
 	};
 
@@ -49,17 +31,13 @@ pub fn parseStem(fileStem: &str) -> ParsedStem {
 		return untagged(None);
 	};
 
-	let tag = rawTag.trim().to_ascii_lowercase();
-	let target = match tag.as_str() {
-		SERVER_TAG => ScriptTarget::Server,
-		CLIENT_TAG => ScriptTarget::Client,
-		_ => {
-			return untagged(Some(format!(
-				"unknown tag @{}, treating the file as untagged",
-				rawTag.trim()
-			)));
-		}
-	};
+	let tag = rawTag.trim().to_lowercase();
+	if !isKnownRoute(&tag) {
+		return untagged(Some(format!(
+			"unknown tag @{}, treating the file as untagged",
+			rawTag.trim()
+		)));
+	}
 
 	let baseName = rawBaseName.trim().to_string();
 	let warning = baseName
@@ -68,7 +46,7 @@ pub fn parseStem(fileStem: &str) -> ParsedStem {
 
 	ParsedStem {
 		baseName,
-		target,
+		route: Some(tag),
 		warning,
 	}
 }
@@ -77,45 +55,49 @@ pub fn parseStem(fileStem: &str) -> ParsedStem {
 mod tests {
 	use super::*;
 
-	fn parsed(fileStem: &str) -> (String, ScriptTarget) {
-		let result = parseStem(fileStem);
-		(result.baseName, result.target)
+	fn isKnown(tag: &str) -> bool {
+		matches!(tag, "server" | "client" | "gui")
+	}
+
+	fn parsed(fileStem: &str) -> (String, Option<String>) {
+		let result = parseStem(fileStem, &isKnown);
+		(result.baseName, result.route)
 	}
 
 	#[test]
-	fn untaggedStemIsShared() {
-		assert_eq!(parsed("combat"), ("combat".into(), ScriptTarget::Shared));
+	fn untaggedStemHasNoRoute() {
+		assert_eq!(parsed("combat"), ("combat".into(), None));
 	}
 
 	#[test]
-	fn serverAndClientTagsAreStripped() {
-		assert_eq!(parsed("combat@server"), ("combat".into(), ScriptTarget::Server));
-		assert_eq!(parsed("hud@client"), ("hud".into(), ScriptTarget::Client));
+	fn tagsAreStripped() {
+		assert_eq!(parsed("combat@server"), ("combat".into(), Some("server".into())));
+		assert_eq!(parsed("hud@gui"), ("hud".into(), Some("gui".into())));
 	}
 
 	#[test]
 	fn whitespaceAndCaseAreTolerated() {
-		assert_eq!(parsed("name@ client"), ("name".into(), ScriptTarget::Client));
-		assert_eq!(parsed("name @server"), ("name".into(), ScriptTarget::Server));
-		assert_eq!(parsed("name@CLIENT "), ("name".into(), ScriptTarget::Client));
+		assert_eq!(parsed("name@ client"), ("name".into(), Some("client".into())));
+		assert_eq!(parsed("name @server"), ("name".into(), Some("server".into())));
+		assert_eq!(parsed("name@CLIENT "), ("name".into(), Some("client".into())));
 	}
 
 	#[test]
 	fn lastDelimiterWins() {
-		assert_eq!(parsed("a@b@server"), ("a@b".into(), ScriptTarget::Server));
+		assert_eq!(parsed("a@b@server"), ("a@b".into(), Some("server".into())));
 	}
 
 	#[test]
 	fn unknownTagKeepsFullNameAndWarns() {
-		let result = parseStem("name@foo");
+		let result = parseStem("name@foo", &isKnown);
 		assert_eq!(result.baseName, "name@foo");
-		assert_eq!(result.target, ScriptTarget::Shared);
+		assert_eq!(result.route, None);
 		assert!(result.warning.is_some());
 	}
 
 	#[test]
 	fn missingNameWarnsWithEmptyBase() {
-		let result = parseStem("@server");
+		let result = parseStem("@server", &isKnown);
 		assert!(result.baseName.is_empty());
 		assert!(result.warning.is_some());
 	}

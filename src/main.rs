@@ -1,5 +1,6 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
+mod ConfigFile;
 mod Routing;
 mod SourceTree;
 
@@ -14,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
-use Routing::ClientTarget;
+use ConfigFile::{
+    defaultSettingsJson, loadSettings, Settings, CONFIG_FILE_NAME, DEFAULT_CLIENT_ENTRY_PATH,
+    DEFAULT_MOUNT_UI_PATH, DEFAULT_SERVER_ENTRY_PATH,
+};
 use SourceTree::{buildProject, TreeOptions};
 
 const LuauBareExtension: &str = "luau";
@@ -30,13 +34,9 @@ const RokitConfigFileName: &str = "rokit.toml";
 const GitkeepFileName: &str = ".gitkeep";
 
 const SourceDirectoryName: &str = "src";
-const PackagesDirectoryName: &str = "Packages";
-const ServerPackagesDirectoryName: &str = "ServerPackages";
-const PackageDirectoryNames: &[&str] = &[PackagesDirectoryName, ServerPackagesDirectoryName];
-
-const MountUiPath: &str = "src/startup/MountUI.luau";
-const ClientEntryPath: &str = "src/startup/Client.client.luau"; // these stay as .client so that it can be properly be ran as a client script and vice versa
-const ServerEntryPath: &str = "src/startup/Server.server.luau";
+const MountUiPath: &str = DEFAULT_MOUNT_UI_PATH;
+const ClientEntryPath: &str = DEFAULT_CLIENT_ENTRY_PATH;
+const ServerEntryPath: &str = DEFAULT_SERVER_ENTRY_PATH;
 
 const DefaultProjectName: &str = "roblox-project";
 const DefaultWallyScope: &str = "scope";
@@ -96,7 +96,7 @@ struct CliArguments {
 
     #[arg(
         long = "watch",
-        help = "Like --sync, then keep regenerating on added/removed/renamed files"
+        help = "Force watching even if featuretree.json sets watch to false"
     )]
     Watch: bool,
 
@@ -110,12 +110,10 @@ struct CliArguments {
     SkipInstall: bool,
 
     #[arg(
-        long = "client-target",
-        value_enum,
-        default_value = "starter-player-scripts",
-        help = "Where @client scripts are placed"
+        long = "once",
+        help = "Generate once and exit instead of watching (watching is on by default)"
     )]
-    clientTarget: ClientTarget,
+    once: bool,
 }
 
 struct ProjectConfig {
@@ -127,7 +125,7 @@ struct ProjectConfig {
     IsWatching: bool,
     ShouldForce: bool,
     ShouldSkipInstall: bool,
-    clientTarget: ClientTarget,
+    settings: Settings,
 }
 
 impl ProjectConfig {
@@ -140,7 +138,13 @@ impl ProjectConfig {
             .and_then(|Name| Name.to_str())
             .unwrap_or(DefaultProjectName)
             .to_string();
-        let ProjectName = Arguments.Name.unwrap_or(FolderName);
+        let LoadedSettings = loadSettings(&Root).map_err(|ConfigErrors| {
+            io::Error::new(io::ErrorKind::InvalidData, ConfigErrors.join("\n"))
+        })?;
+        let ProjectName = Arguments
+            .Name
+            .or_else(|| LoadedSettings.projectName.clone())
+            .unwrap_or(FolderName);
 
         let RawScope = Arguments.Scope.unwrap_or_else(ReadUsername);
         let ScopeSlug = ToSlug(&RawScope);
@@ -156,10 +160,10 @@ impl ProjectConfig {
             ProjectName,
             WallyScope,
             IsSyncOnly: Arguments.Sync || Arguments.Watch,
-            IsWatching: Arguments.Watch,
+            IsWatching: !Arguments.once && (Arguments.Watch || LoadedSettings.watch),
             ShouldForce: Arguments.Force,
             ShouldSkipInstall: Arguments.SkipInstall,
-            clientTarget: Arguments.clientTarget,
+            settings: LoadedSettings,
         })
     }
 
@@ -168,12 +172,7 @@ impl ProjectConfig {
             root: self.Root.clone(),
             sourceDirectory: self.SourceDirectory.clone(),
             projectName: self.ProjectName.clone(),
-            clientTarget: self.clientTarget,
-            sharedStartupScripts: vec![
-                ("MountUI".to_string(), MountUiPath.to_string()),
-                ("Client".to_string(), ClientEntryPath.to_string()),
-            ],
-            serverStartupScripts: vec![("Server".to_string(), ServerEntryPath.to_string())],
+            settings: self.settings.clone(),
         }
     }
 }
@@ -523,6 +522,7 @@ fn BuildScaffoldFiles(Config: &ProjectConfig) -> Vec<(&'static str, String)> {
         ("stylua.toml", "indent_type = \"Tabs\"\n".to_string()),
         ("selene.toml", "std = \"roblox\"\n".to_string()),
         ("wally.toml", WallyManifest),
+        (CONFIG_FILE_NAME, defaultSettingsJson()),
     ]
 }
 
@@ -531,9 +531,9 @@ struct ScaffoldTally {
     KeptCount: usize,
 }
 
-fn CreatePackageDirectories(Root: &Path) -> io::Result<()> {
-    for DirectoryName in PackageDirectoryNames {
-        fs::create_dir_all(Root.join(DirectoryName))?;
+fn CreatePackageDirectories(Config: &ProjectConfig) -> io::Result<()> {
+    for DirectoryName in Config.settings.packages.keys() {
+        fs::create_dir_all(Config.Root.join(DirectoryName))?;
     }
     Ok(())
 }
@@ -561,7 +561,7 @@ fn WriteScaffoldFiles(Config: &ProjectConfig) -> Result<ScaffoldTally, StepResul
 }
 
 fn Scaffold(Config: &ProjectConfig) -> StepResult {
-    if let Err(DirectoryError) = CreatePackageDirectories(&Config.Root) {
+    if let Err(DirectoryError) = CreatePackageDirectories(Config) {
         return StepResult::FailedWithError("mkdir failed", DirectoryError);
     }
 
@@ -708,30 +708,78 @@ fn SetupToolchain(Config: &ProjectConfig, Style: &TerminalStyle, FailureCount: &
     });
 }
 
-fn IsRelevantPath(ChangedPath: &Path, SourceDirectory: &Path) -> bool {
-    if !ChangedPath.starts_with(SourceDirectory) {
-        return true;
+fn isPackagePath(changedPath: &Path, config: &ProjectConfig) -> bool {
+    config
+        .settings
+        .packages
+        .keys()
+        .any(|directoryName| changedPath.starts_with(config.Root.join(directoryName)))
+}
+
+fn isConfigPath(changedPath: &Path) -> bool {
+    changedPath.file_name().and_then(|name| name.to_str()) == Some(CONFIG_FILE_NAME)
+}
+
+fn IsRelevantPath(ChangedPath: &Path, Config: &ProjectConfig) -> bool {
+    if !ChangedPath.starts_with(&Config.SourceDirectory) {
+        return isPackagePath(ChangedPath, Config);
     }
 
     let extension = ChangedPath.extension().and_then(|text| text.to_str());
     extension == Some(LuauBareExtension) || !ChangedPath.is_file()
 }
 
-fn HasRelevantEvent(Events: &[DebouncedEvent], SourceDirectory: &Path) -> bool {
+fn HasRelevantEvent(Events: &[DebouncedEvent], Config: &ProjectConfig) -> bool {
     Events
         .iter()
-        .any(|Event| IsRelevantPath(&Event.path, SourceDirectory))
+        .any(|Event| IsRelevantPath(&Event.path, Config))
 }
 
-fn isRelevantBatch(
+#[derive(Default)]
+struct BatchChange {
+    sourceChanged: bool,
+    configChanged: bool,
+}
+
+impl BatchChange {
+    fn merge(&mut self, other: BatchChange) {
+        self.sourceChanged |= other.sourceChanged;
+        self.configChanged |= other.configChanged;
+    }
+}
+
+fn classifyBatch(
     batch: Result<Vec<DebouncedEvent>, notify::Error>,
     config: &ProjectConfig,
     style: &TerminalStyle,
-) -> bool {
+) -> BatchChange {
     match batch {
-        Ok(events) => HasRelevantEvent(&events, &config.SourceDirectory),
+        Ok(events) => BatchChange {
+            sourceChanged: HasRelevantEvent(&events, config),
+            configChanged: events.iter().any(|event| isConfigPath(&event.path)),
+        },
         Err(watchError) => {
             println!("{} Watch error: {watchError:?}", style.Red(FailureIcon));
+            BatchChange::default()
+        }
+    }
+}
+
+fn reloadSettings(config: &mut ProjectConfig, style: &TerminalStyle) -> bool {
+    match loadSettings(&config.Root) {
+        Ok(settings) => {
+            config.settings = settings;
+            println!("\n{} {CONFIG_FILE_NAME} reloaded", style.Cyan("●"));
+            true
+        }
+        Err(errors) => {
+            println!(
+                "\n{} {CONFIG_FILE_NAME} is invalid, keeping previous settings",
+                style.Red(FailureIcon)
+            );
+            for error in errors {
+                println!("  {}", style.Dim(&error));
+            }
             false
         }
     }
@@ -742,11 +790,13 @@ fn RegisterWatchTargets(
     Config: &ProjectConfig,
     Style: &TerminalStyle,
 ) {
-    let WatchTargets = [
+    let mut WatchTargets = vec![
         (Config.SourceDirectory.clone(), RecursiveMode::Recursive),
-        (Config.Root.join(PackagesDirectoryName), RecursiveMode::NonRecursive),
-        (Config.Root.join(ServerPackagesDirectoryName), RecursiveMode::NonRecursive),
+        (Config.Root.clone(), RecursiveMode::NonRecursive),
     ];
+    for PackageDirectory in Config.settings.packages.keys() {
+        WatchTargets.push((Config.Root.join(PackageDirectory), RecursiveMode::NonRecursive));
+    }
 
     for (Directory, Mode) in WatchTargets {
         if !Directory.exists() {
@@ -786,7 +836,7 @@ fn RegenerateAfterChange(
     }
 }
 
-fn WatchProject(Config: &ProjectConfig, Style: &TerminalStyle, FailureCount: &mut usize) {
+fn WatchProject(Config: &mut ProjectConfig, Style: &TerminalStyle, FailureCount: &mut usize) {
     let IsRojoAvailable = IsToolAvailable(ProgramRojo, &Config.Root);
     if IsRojoAvailable {
         RunStep("rojo sourcemap", Style, FailureCount, || GenerateSourcemap(Config));
@@ -819,12 +869,13 @@ fn WatchProject(Config: &ProjectConfig, Style: &TerminalStyle, FailureCount: &mu
     );
 
     while let Ok(firstBatch) = Receiver.recv() {
-        let mut shouldRegenerate = isRelevantBatch(firstBatch, Config, Style);
+        let mut change = classifyBatch(firstBatch, Config, Style);
         while let Ok(pendingBatch) = Receiver.try_recv() {
-            shouldRegenerate |= isRelevantBatch(pendingBatch, Config, Style);
+            change.merge(classifyBatch(pendingBatch, Config, Style));
         }
 
-        if shouldRegenerate {
+        let isConfigApplied = change.configChanged && reloadSettings(Config, Style);
+        if change.sourceChanged || isConfigApplied {
             RegenerateAfterChange(Config, Style, FailureCount, IsRojoAvailable);
         }
     }
@@ -853,12 +904,13 @@ fn PrintSummary(Config: &ProjectConfig, Style: &TerminalStyle, FailureCount: usi
 
     if !Config.IsSyncOnly {
         println!("  {}  {}", Style.Dim("next"), Style.Cyan("rojo serve"));
-        println!(
-            "  {}  re-run with {} or {} after adding or removing .luau files",
-            Style.Dim("tip "),
-            Style.Cyan("--sync"),
-            Style.Cyan("--watch")
-        );
+        if !Config.IsWatching {
+            println!(
+                "  {}  re-run without {} to keep syncing after .luau files change",
+                Style.Dim("tip "),
+                Style.Cyan("--once")
+            );
+        }
     }
     println!();
 }
@@ -868,7 +920,7 @@ fn main() -> ExitCode {
     let Style = TerminalStyle::Detect();
     let mut FailureCount: usize = 0;
 
-    let Config = match ProjectConfig::FromArguments(CliArguments::parse()) {
+    let mut Config = match ProjectConfig::FromArguments(CliArguments::parse()) {
         Ok(LoadedConfig) => LoadedConfig,
         Err(ConfigError) => {
             eprintln!("\n{} {ConfigError}", Style.Red(FailureIcon));
@@ -889,12 +941,7 @@ fn main() -> ExitCode {
         || WriteProjectFile(&Config),
     );
 
-    if Config.IsWatching {
-        WatchProject(&Config, &Style, &mut FailureCount);
-        return ExitCode::SUCCESS;
-    }
-
-    if Config.IsSyncOnly && IsToolAvailable(ProgramRojo, &Config.Root) {
+    if Config.IsSyncOnly && !Config.IsWatching && IsToolAvailable(ProgramRojo, &Config.Root) {
         RunStep("rojo sourcemap", &Style, &mut FailureCount, || GenerateSourcemap(&Config));
     }
 
@@ -904,6 +951,11 @@ fn main() -> ExitCode {
     }
 
     PrintSummary(&Config, &Style, FailureCount, &FormatDuration(StartedAt.elapsed()));
+
+    if Config.IsWatching {
+        WatchProject(&mut Config, &Style, &mut FailureCount);
+        return ExitCode::SUCCESS;
+    }
 
     if FailureCount > 0 {
         ExitCode::FAILURE
