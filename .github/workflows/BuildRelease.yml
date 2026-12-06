@@ -17,18 +17,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - Runner: ubuntu-latest
-            Target: x86_64-unknown-linux-gnu
-            Label: linux-x86_64
-          - Runner: ubuntu-24.04-arm
-            Target: aarch64-unknown-linux-gnu
-            Label: linux-aarch64
-          - Runner: macos-latest
-            Target: x86_64-apple-darwin
-            Label: macos-x86_64
-          - Runner: macos-latest
-            Target: aarch64-apple-darwin
-            Label: macos-aarch64
+          # - Runner: ubuntu-latest
+          #   Target: x86_64-unknown-linux-gnu
+          #   Label: linux-x86_64
+          # - Runner: ubuntu-24.04-arm
+          #   Target: aarch64-unknown-linux-gnu
+          #   Label: linux-aarch64
+          # - Runner: macos-latest
+          #   Target: x86_64-apple-darwin
+          #   Label: macos-x86_64
+          # - Runner: macos-latest
+          #   Target: aarch64-apple-darwin
+          #   Label: macos-aarch64
           - Runner: windows-latest
             Target: x86_64-pc-windows-msvc
             Label: windows-x86_64
