@@ -1,0 +1,18 @@
+[package]
+name = "feature-tree"
+version = "0.1.0"
+edition = "2021"
+description = "Rojo + Wally project initializer and tree syncer"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+notify = "6"
+notify-debouncer-mini = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
