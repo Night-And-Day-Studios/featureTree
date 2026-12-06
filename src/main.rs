@@ -1,10 +1,11 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
+mod Routing;
+mod SourceTree;
+
 use clap::Parser;
 use notify::{RecursiveMode, Watcher};
 use notify_debouncer_mini::{new_debouncer, DebouncedEvent};
-use serde::Serialize;
-use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -13,17 +14,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
-use walkdir::WalkDir;
+use Routing::ClientTarget;
+use SourceTree::{buildProject, TreeOptions};
 
-const LuauExtension: &str = ".luau";
 const LuauBareExtension: &str = "luau";
-const ServerSuffix: &str = "@server";
-const ClientSuffix: &str = "@client";
-const InitFileStem: &str = "init";
-const PosixSeparator: &str = "/";
 const DebounceMilliseconds: u64 = 200;
 const MaxFailureDetailLines: usize = 6;
 const MillisecondsPerSecond: u128 = 1000;
+const TEMPORARY_SUFFIX: &str = ".tmp";
 
 const ProjectFileName: &str = "default.project.json";
 const SourcemapFileName: &str = "sourcemap.json";
@@ -32,39 +30,25 @@ const RokitConfigFileName: &str = "rokit.toml";
 const GitkeepFileName: &str = ".gitkeep";
 
 const SourceDirectoryName: &str = "src";
-const StartupDirectoryName: &str = "startup";
 const PackagesDirectoryName: &str = "Packages";
 const ServerPackagesDirectoryName: &str = "ServerPackages";
 const PackageDirectoryNames: &[&str] = &[PackagesDirectoryName, ServerPackagesDirectoryName];
 
 const MountUiPath: &str = "src/startup/MountUI.luau";
 const ClientEntryPath: &str = "src/startup/Client.client.luau"; // these stay as .client so that it can be properly be ran as a client script and vice versa
-const ServerEntryPath: &str = "src/startup/Server.server.luau"; 
-
-const ClassNameKey: &str = "$className";
-const PathKey: &str = "$path";
-const FolderClassName: &str = "Folder";
-const DataModelClassName: &str = "DataModel";
-const ReplicatedStorageName: &str = "ReplicatedStorage";
-const ServerScriptServiceName: &str = "ServerScriptService";
-const SourceFolderName: &str = "Source";
-const StartupFolderName: &str = "Startup";
-const TopLevelFolderNames: &[&str] = &["Features", "Core", "Game"];
+const ServerEntryPath: &str = "src/startup/Server.server.luau";
 
 const DefaultProjectName: &str = "roblox-project";
 const DefaultWallyScope: &str = "scope";
 const UnixUsernameVariable: &str = "USER";
 const WindowsUsernameVariable: &str = "USERNAME";
 const NoColorVariable: &str = "NO_COLOR";
-const UiFolderName: &str = "ui";
-const UiInstanceName: &str = "UI";
 
 const ProgramRokit: &str = "rokit";
 const ProgramRojo: &str = "rojo";
 const ProgramWally: &str = "wally";
 const RokitInstallUrl: &str = "https://github.com/rojo-rbx/rokit";
 const RokitTools: &[&str] = &["rojo-rbx/rojo", "UpliftGames/wally"];
-const GenericFileNames: &[&str] = &["server", "client", "utils", "types"];
 const GitignoreEntries: &[&str] = &[
     "Packages/",
     "ServerPackages/",
@@ -124,6 +108,14 @@ struct CliArguments {
         help = "Don't run `rokit`, `wally install`, or `rojo sourcemap`"
     )]
     SkipInstall: bool,
+
+    #[arg(
+        long = "client-target",
+        value_enum,
+        default_value = "starter-player-scripts",
+        help = "Where @client scripts are placed"
+    )]
+    clientTarget: ClientTarget,
 }
 
 struct ProjectConfig {
@@ -135,6 +127,7 @@ struct ProjectConfig {
     IsWatching: bool,
     ShouldForce: bool,
     ShouldSkipInstall: bool,
+    clientTarget: ClientTarget,
 }
 
 impl ProjectConfig {
@@ -166,7 +159,22 @@ impl ProjectConfig {
             IsWatching: Arguments.Watch,
             ShouldForce: Arguments.Force,
             ShouldSkipInstall: Arguments.SkipInstall,
+            clientTarget: Arguments.clientTarget,
         })
+    }
+
+    fn toTreeOptions(&self) -> TreeOptions {
+        TreeOptions {
+            root: self.Root.clone(),
+            sourceDirectory: self.SourceDirectory.clone(),
+            projectName: self.ProjectName.clone(),
+            clientTarget: self.clientTarget,
+            sharedStartupScripts: vec![
+                ("MountUI".to_string(), MountUiPath.to_string()),
+                ("Client".to_string(), ClientEntryPath.to_string()),
+            ],
+            serverStartupScripts: vec![("Server".to_string(), ServerEntryPath.to_string())],
+        }
     }
 }
 
@@ -192,18 +200,6 @@ fn ToSlug(Text: &str) -> String {
     }
 
     Slug.trim_matches('-').to_string()
-}
-
-fn ToPascalCase(Text: &str) -> String {
-    if Text.eq_ignore_ascii_case(UiFolderName) {
-        return UiInstanceName.to_string();
-    }
-
-    let mut Characters = Text.chars();
-    match Characters.next() {
-        None => String::new(),
-        Some(First) => First.to_uppercase().collect::<String>() + Characters.as_str(),
-    }
 }
 
 struct TerminalStyle {
@@ -458,6 +454,20 @@ fn WriteRelative(
     Ok(true)
 }
 
+fn writeAtomically(root: &Path, relativePath: &str, content: &str) -> io::Result<bool> {
+    if ReadRelative(root, relativePath).as_deref() == Some(content) {
+        return Ok(false);
+    }
+
+    let temporaryPath = root.join(format!("{relativePath}{TEMPORARY_SUFFIX}"));
+    fs::write(&temporaryPath, content)?;
+    if let Err(renameError) = fs::rename(&temporaryPath, root.join(relativePath)) {
+        let _ = fs::remove_file(&temporaryPath);
+        return Err(renameError);
+    }
+    Ok(true)
+}
+
 fn AppendToGitignore(Root: &Path, Entries: &[&str]) -> io::Result<()> {
     let ExistingContent = ReadRelative(Root, GitignoreFileName).unwrap_or_default();
     let PresentLines: HashSet<&str> = ExistingContent.lines().map(str::trim).collect();
@@ -596,283 +606,28 @@ fn SummarizeScaffold(Tally: ScaffoldTally) -> StepResult {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RojoProject {
-    Name: String,
-    EmitLegacyScripts: bool,
-    Tree: Value,
-}
-
-struct SourceFile {
-    ProjectPath: String,
-    Directories: Vec<String>,
-    Folders: Vec<String>,
-    InstanceName: String,
-    IsInit: bool,
-    IsServer: bool,
-}
-
-fn ObjectNode(Entries: Vec<(&str, Value)>) -> Value {
-    let mut Node = Map::new();
-    for (Key, Child) in Entries {
-        Node.insert(Key.to_string(), Child);
-    }
-    Value::Object(Node)
-}
-
-fn FolderNode() -> Value {
-    ObjectNode(vec![(ClassNameKey, Value::String(FolderClassName.to_string()))])
-}
-
-fn PathNode(TargetPath: &str) -> Value {
-    ObjectNode(vec![(PathKey, Value::String(TargetPath.to_string()))])
-}
-
-fn PackagesNode(Root: &Path, DirectoryName: &str) -> Value {
-    let HasPackages = fs::read_dir(Root.join(DirectoryName))
-        .ok()
-        .map(|Entries| {
-            Entries
-                .flatten()
-                .any(|Entry| Entry.file_name().to_string_lossy() != GitkeepFileName)
-        })
-        .unwrap_or(false);
-
-    if HasPackages {
-        PathNode(DirectoryName)
-    } else {
-        FolderNode()
-    }
-}
-
-fn SplitScriptSuffix(FileStem: &str) -> (&str, bool) {
-    let IsServer = FileStem.ends_with(ServerSuffix);
-    let BaseName = FileStem
-        .strip_suffix(ServerSuffix)
-        .or_else(|| FileStem.strip_suffix(ClientSuffix))
-        .unwrap_or(FileStem);
-    (BaseName, IsServer)
-}
-
-fn ResolveInstanceName(BaseName: &str, ParentFolder: &str, IsInit: bool) -> String {
-    if IsInit {
-        return ParentFolder.to_string();
-    }
-
-    let IsGenericName = GenericFileNames.contains(&BaseName.to_lowercase().as_str());
-    if IsGenericName {
-        format!("{ParentFolder}{}", ToPascalCase(BaseName))
-    } else {
-        BaseName.to_string()
-    }
-}
-
-fn ParseSourceFile(RelativePath: &Path) -> Option<SourceFile> {
-    let mut Directories: Vec<String> = RelativePath
-        .iter()
-        .map(|PathPart| PathPart.to_string_lossy().to_string())
-        .collect();
-
-    let FileName = Directories.pop()?;
-    let FileStem = FileName.strip_suffix(LuauExtension)?;
-    let (BaseName, IsServer) = SplitScriptSuffix(FileStem);
-
-    let Folders: Vec<String> = Directories.iter().map(|Directory| ToPascalCase(Directory)).collect();
-    let ParentFolder = Folders.last().cloned().unwrap_or_default();
-    let IsInit = BaseName == InitFileStem;
-
-    let InstanceName = ResolveInstanceName(BaseName, &ParentFolder, IsInit);
-    if InstanceName.is_empty() {
-        return None;
-    }
-
-    let PathParts: Vec<&str> = Directories
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(FileName.as_str()))
-        .collect();
-    let PosixRelativePath = PathParts.join(PosixSeparator);
-
-    Some(SourceFile {
-        ProjectPath: format!("{SourceDirectoryName}{PosixSeparator}{PosixRelativePath}"),
-        Directories,
-        Folders,
-        InstanceName,
-        IsInit,
-        IsServer,
-    })
-}
-
-fn IsMappableSourcePath(RelativePath: &Path) -> bool {
-    let TopFolder = RelativePath
-        .iter()
-        .next()
-        .and_then(|PathPart| PathPart.to_str())
-        .unwrap_or("");
-
-    TopFolder != StartupDirectoryName && RelativePath.to_string_lossy().ends_with(LuauExtension)
-}
-
-fn CompareSourceFiles(Left: &SourceFile, Right: &SourceFile) -> std::cmp::Ordering {
-    Right
-        .IsInit
-        .cmp(&Left.IsInit)
-        .then_with(|| Left.Directories.len().cmp(&Right.Directories.len()))
-        .then_with(|| Left.ProjectPath.cmp(&Right.ProjectPath))
-}
-
-fn ListSourceFiles(SourceDirectory: &Path) -> Vec<SourceFile> {
-    if !SourceDirectory.exists() {
-        return Vec::new();
-    }
-
-    let mut Files: Vec<SourceFile> = WalkDir::new(SourceDirectory)
-        .into_iter()
-        .flatten()
-        .filter(|Entry| Entry.file_type().is_file())
-        .filter_map(|Entry| {
-            Entry
-                .path()
-                .strip_prefix(SourceDirectory)
-                .ok()
-                .map(Path::to_path_buf)
-        })
-        .filter(|RelativePath| IsMappableSourcePath(RelativePath))
-        .filter_map(|RelativePath| ParseSourceFile(&RelativePath))
-        .collect();
-
-    Files.sort_by(CompareSourceFiles);
-    Files
-}
-
-fn EnsureFolder<'a>(TreeRoot: &'a mut Value, FolderNames: &[String]) -> &'a mut Map<String, Value> {
-    let mut Current = TreeRoot;
-    for FolderName in FolderNames {
-        Current = Current
-            .as_object_mut()
-            .expect("Rojo node must be an object")
-            .entry(FolderName.clone())
-            .or_insert_with(FolderNode);
-    }
-    Current.as_object_mut().expect("Rojo node must be an object")
-}
-
-fn IsInsideClaimedDirectory(Directories: &[String], ClaimedDirectories: &HashSet<String>) -> bool {
-    (1..=Directories.len()).any(|Depth| {
-        let AncestorPath = Directories[..Depth].join(PosixSeparator);
-        ClaimedDirectories.contains(&AncestorPath)
-    })
-}
-
-fn InsertInitFile(File: &SourceFile, TargetTree: &mut Value, ClaimedDirectories: &mut HashSet<String>) {
-    let ParentFolders = &File.Folders[..File.Folders.len().saturating_sub(1)];
-    let ParentFolder = EnsureFolder(TargetTree, ParentFolders);
-    let DirectoryPath = File
-        .ProjectPath
-        .rsplit_once(PosixSeparator)
-        .map(|(Directory, _)| Directory)
-        .unwrap_or(SourceDirectoryName);
-
-    ParentFolder.insert(File.InstanceName.clone(), PathNode(DirectoryPath));
-    ClaimedDirectories.insert(File.Directories.join(PosixSeparator));
-}
-
-fn InsertPlainFile(File: &SourceFile, TargetTree: &mut Value) {
-    let ParentFolder = EnsureFolder(TargetTree, &File.Folders);
-    ParentFolder.insert(File.InstanceName.clone(), PathNode(&File.ProjectPath));
-}
-
-fn MapSourceFiles(Files: &[SourceFile], SharedTree: &mut Value, ServerTree: &mut Value) {
-    let mut ClaimedDirectories: HashSet<String> = HashSet::new();
-
-    for File in Files {
-        if IsInsideClaimedDirectory(&File.Directories, &ClaimedDirectories) {
-            continue;
-        }
-
-        let TargetTree: &mut Value = if File.IsServer {
-            &mut *ServerTree
-        } else {
-            &mut *SharedTree
-        };
-
-        if File.IsInit {
-            InsertInitFile(File, TargetTree, &mut ClaimedDirectories);
-        } else {
-            InsertPlainFile(File, TargetTree);
-        }
-    }
-}
-
-fn BuildSourceTree(StartupScripts: &[(&str, &str)]) -> Value {
-    let mut StartupEntries = vec![(ClassNameKey, Value::String(FolderClassName.to_string()))];
-    for (InstanceName, ScriptPath) in StartupScripts {
-        StartupEntries.push((*InstanceName, PathNode(ScriptPath)));
-    }
-
-    let mut TreeEntries = vec![(ClassNameKey, Value::String(FolderClassName.to_string()))];
-    for FolderName in TopLevelFolderNames {
-        TreeEntries.push((*FolderName, FolderNode()));
-    }
-    TreeEntries.push((StartupFolderName, ObjectNode(StartupEntries)));
-
-    ObjectNode(TreeEntries)
-}
-
-fn BuildDataModelTree(Config: &ProjectConfig, SharedTree: Value, ServerTree: Value) -> Value {
-    ObjectNode(vec![
-        (ClassNameKey, Value::String(DataModelClassName.to_string())),
-        (
-            ReplicatedStorageName,
-            ObjectNode(vec![
-                (SourceFolderName, SharedTree),
-                (PackagesDirectoryName, PackagesNode(&Config.Root, PackagesDirectoryName)),
-            ]),
-        ),
-        (
-            ServerScriptServiceName,
-            ObjectNode(vec![
-                (SourceFolderName, ServerTree),
-                (
-                    ServerPackagesDirectoryName,
-                    PackagesNode(&Config.Root, ServerPackagesDirectoryName),
-                ),
-            ]),
-        ),
-    ])
-}
-
-fn BuildProjectTree(Config: &ProjectConfig) -> RojoProject {
-    let mut SharedTree = BuildSourceTree(&[("MountUI", MountUiPath), ("Client", ClientEntryPath)]);
-    let mut ServerTree = BuildSourceTree(&[("Server", ServerEntryPath)]);
-
-    let Files = ListSourceFiles(&Config.SourceDirectory);
-    MapSourceFiles(&Files, &mut SharedTree, &mut ServerTree);
-
-    RojoProject {
-        Name: Config.ProjectName.clone(),
-        EmitLegacyScripts: false,
-        Tree: BuildDataModelTree(Config, SharedTree, ServerTree),
-    }
-}
-
 fn WriteProjectFile(Config: &ProjectConfig) -> StepResult {
-    let Project = BuildProjectTree(Config);
-    let mut Serialized = match serde_json::to_string_pretty(&Project) {
-        Ok(Json) => Json,
-        Err(JsonError) => return StepResult::FailedWithError("JSON error", JsonError),
+    let output = match buildProject(&Config.toTreeOptions()) {
+        Ok(output) => output,
+        Err(errors) => return StepResult::Failed(Some("not written".into()), errors),
     };
-    Serialized.push('\n');
 
-    match WriteRelative(&Config.Root, ProjectFileName, &Serialized, true) {
+    let mut serialized = match serde_json::to_string_pretty(&output.project) {
+        Ok(json) => json,
+        Err(jsonError) => return StepResult::FailedWithError("JSON error", jsonError),
+    };
+    serialized.push('\n');
+
+    let mut result = match writeAtomically(&Config.Root, ProjectFileName, &serialized) {
         Ok(true) => StepResult::Succeeded(),
         Ok(false) => StepResult::Skipped("unchanged"),
-        Err(WriteError) => StepResult::FailedWithError(
+        Err(writeError) => StepResult::FailedWithError(
             format!("failed writing {ProjectFileName}"),
-            WriteError,
+            writeError,
         ),
-    }
+    };
+    result.Details = output.warnings;
+    result
 }
 
 fn GenerateSourcemap(Config: &ProjectConfig) -> StepResult {
@@ -958,16 +713,28 @@ fn IsRelevantPath(ChangedPath: &Path, SourceDirectory: &Path) -> bool {
         return true;
     }
 
-    let Extension = ChangedPath.extension().and_then(|ExtensionText| ExtensionText.to_str());
-    let IsLuauFile = Extension == Some(LuauBareExtension);
-    let IsDirectory = Extension.is_none();
-    IsLuauFile || IsDirectory
+    let extension = ChangedPath.extension().and_then(|text| text.to_str());
+    extension == Some(LuauBareExtension) || !ChangedPath.is_file()
 }
 
 fn HasRelevantEvent(Events: &[DebouncedEvent], SourceDirectory: &Path) -> bool {
     Events
         .iter()
         .any(|Event| IsRelevantPath(&Event.path, SourceDirectory))
+}
+
+fn isRelevantBatch(
+    batch: Result<Vec<DebouncedEvent>, notify::Error>,
+    config: &ProjectConfig,
+    style: &TerminalStyle,
+) -> bool {
+    match batch {
+        Ok(events) => HasRelevantEvent(&events, &config.SourceDirectory),
+        Err(watchError) => {
+            println!("{} Watch error: {watchError:?}", style.Red(FailureIcon));
+            false
+        }
+    }
 }
 
 fn RegisterWatchTargets(
@@ -1051,16 +818,13 @@ fn WatchProject(Config: &ProjectConfig, Style: &TerminalStyle, FailureCount: &mu
         Style.Dim("(Ctrl+C to stop)")
     );
 
-    for Batch in Receiver {
-        let Events = match Batch {
-            Ok(DebouncedEvents) => DebouncedEvents,
-            Err(WatchError) => {
-                println!("{} Watch error: {WatchError:?}", Style.Red(FailureIcon));
-                continue;
-            }
-        };
+    while let Ok(firstBatch) = Receiver.recv() {
+        let mut shouldRegenerate = isRelevantBatch(firstBatch, Config, Style);
+        while let Ok(pendingBatch) = Receiver.try_recv() {
+            shouldRegenerate |= isRelevantBatch(pendingBatch, Config, Style);
+        }
 
-        if HasRelevantEvent(&Events, &Config.SourceDirectory) {
+        if shouldRegenerate {
             RegenerateAfterChange(Config, Style, FailureCount, IsRojoAvailable);
         }
     }
