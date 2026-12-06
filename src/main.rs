@@ -17,8 +17,8 @@ use walkdir::WalkDir;
 
 const LuauExtension: &str = ".luau";
 const LuauBareExtension: &str = "luau";
-const ServerSuffix: &str = ".server";
-const ClientSuffix: &str = ".client";
+const ServerSuffix: &str = "@server";
+const ClientSuffix: &str = "@client";
 const InitFileStem: &str = "init";
 const PosixSeparator: &str = "/";
 const DebounceMilliseconds: u64 = 200;
@@ -38,8 +38,8 @@ const ServerPackagesDirectoryName: &str = "ServerPackages";
 const PackageDirectoryNames: &[&str] = &[PackagesDirectoryName, ServerPackagesDirectoryName];
 
 const MountUiPath: &str = "src/startup/MountUI.luau";
-const ClientEntryPath: &str = "src/startup/Client.client.luau";
-const ServerEntryPath: &str = "src/startup/Server.server.luau";
+const ClientEntryPath: &str = "src/startup/Client.client.luau"; // these stay as .client so that it can be properly be ran as a client script and vice versa
+const ServerEntryPath: &str = "src/startup/Server.server.luau"; 
 
 const ClassNameKey: &str = "$className";
 const PathKey: &str = "$path";
