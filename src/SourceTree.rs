@@ -521,7 +521,7 @@ pub fn buildProject(options: &TreeOptions) -> Result<BuildOutput, Vec<String>> {
 
 	let project = RojoProject {
 		name: options.projectName.clone(),
-		emitLegacyScripts: false,
+		emitLegacyScripts: options.settings.emitLegacyScripts,
 		syncRules,
 		tree: buildDataModelTree(options, trees),
 	};

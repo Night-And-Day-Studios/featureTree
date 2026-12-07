@@ -43,6 +43,8 @@ pub struct Settings {
 	pub projectName: Option<String>,
 	#[serde(default = "defaultWatch")]
 	pub watch: bool,
+	#[serde(default)]
+	pub emitLegacyScripts: bool,
 	#[serde(default = "defaultRoutes")]
 	pub routes: BTreeMap<String, String>,
 	#[serde(default = "defaultFolders")]
@@ -101,6 +103,7 @@ impl Default for Settings {
 		Self {
 			projectName: None,
 			watch: defaultWatch(),
+			emitLegacyScripts: false,
 			routes: defaultRoutes(),
 			folders: defaultFolders(),
 			packages: defaultPackages(),
@@ -209,6 +212,7 @@ fn validate(settings: Settings) -> Result<Settings, Vec<String>> {
 	Ok(Settings {
 		projectName: settings.projectName,
 		watch: settings.watch,
+		emitLegacyScripts: settings.emitLegacyScripts,
 		routes,
 		folders: settings.folders,
 		packages,
@@ -257,12 +261,18 @@ mod tests {
 
 	#[test]
 	fn unknownFieldIsRejected() {
-		assert!(parseSettings(r#"{ "watch": true }"#).is_err());
+		assert!(parseSettings(r#"{ "wach": true }"#).is_err());
 	}
 
 	#[test]
 	fn packageWithUnknownRouteIsRejected() {
 		assert!(parseSettings(r#"{ "packages": { "Packages": "nowhere" } }"#).is_err());
+	}
+
+	#[test]
+	fn legacyScriptsDefaultToOffAndCanBeEnabled() {
+		assert!(!parseSettings("{}").unwrap().emitLegacyScripts);
+		assert!(parseSettings(r#"{ "emitLegacyScripts": true }"#).unwrap().emitLegacyScripts);
 	}
 
 	#[test]
